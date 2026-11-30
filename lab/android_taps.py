@@ -14,11 +14,11 @@ OUT.mkdir(exist_ok=True)
 PAGE = os.environ["PAGE_URL"]
 CHROME = "com.android.chrome"
 LINKS = ["Link A data download", "Link B data plain", "Link C address plain", "Link D address download", "Link E Google"]
-EARLY = ["Accept & continue", "No thanks", "No, thanks", "Got it", "Use without an account", "Not now"]
+EARLY = ["Wait", "Accept & continue", "No thanks", "No, thanks", "Got it", "Use without an account", "Not now"]
 # What to tap next if the phone shows it, most final first, and how many times each may be tapped.
 FOLLOW = ["Add to calendar", "Add all", "Save", "Add", "Import", "Open", "Download", "Download anyway", "Calendar",
-          "Just once", "Always", "Allow", "While using the app", "Got it", "next page", "Done", "Continue", "OK"]
-MANY = {"next page": 4, "Allow": 3, "Continue": 2, "Got it": 2}
+          "Just once", "Always", "Allow", "While using the app", "Got it", "next page", "Done", "Continue", "OK", "Wait", "Skip"]
+MANY = {"next page": 4, "Allow": 3, "Continue": 2, "Got it": 2, "Wait": 3}
 DONE = {"save", "add to calendar", "add", "add all", "import"}
 
 
