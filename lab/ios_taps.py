@@ -20,12 +20,13 @@ SAFARI = "com.apple.mobilesafari"
 LINKS = ["Link A data download", "Link B data plain", "Link C address plain", "Link D address download", "Link E Google"]
 # What to tap next if the phone shows it, most final first. A trailing * means "starts with".
 TOP = ["Add to Calendar", "Add All", "Add"]
-REST = ["Allow", "Open", "Downloads", "test-drop-off*", "event-*", "OK"]
+REST = ["Allow", "Open", "Downloads", "test-drop-off*", "OK"]
 ORDERS = {
     "view": TOP + ["View", "Download"] + REST,
     "download": TOP + ["Download", "View"] + REST,
 }
 DONE = {"Add to Calendar", "Add All", "Add"}
+EARLY = ["Continue", "Not Now", "Close", "OK"]
 KEEP = ("Button", "Link", "StaticText", "Alert", "Sheet", "Cell", "TextField", "Other", "NavigationBar")
 TAPPABLE = ("Button", "Cell", "StaticText")
 
@@ -96,6 +97,7 @@ def snap(tag, log):
 
 
 def matches(label, pattern):
+    label, pattern = label.lower(), pattern.lower()
     return label.startswith(pattern[:-1]) if pattern.endswith("*") else label == pattern
 
 
@@ -139,24 +141,33 @@ def run(link, n, way, url):
     tag = f"{n}-{link.split()[1]}-{way}"
     open_page(url)
     rows = snap(f"{tag}-0-page", log)
-    for _ in range(4):  # first-run tips Safari may show before the page
-        if any(r["label"] == link for r in rows):
+    for turn in range(6):  # first-run tips Safari may show before or over the page
+        _, early = pick(rows, EARLY, [], ("Button",))
+        if early is None and any(r["label"] == link for r in rows):
             break
-        _, early = pick(rows, ["Continue", "Not Now", "Close", "OK"], [], ("Button",))
         if early:
             tap_at(early)
             log.append({"tapped": early["label"], "as": "early"})
-        time.sleep(4)
-        rows = snap(f"{tag}-0-page-again", log)
+        elif turn in (1, 3):  # Safari opened on its own start page: ask for the test page again
+            subprocess.run(["xcrun", "simctl", "openurl", UDID, url], check=False)
+            log.append({"tapped": "(the test page opened again)", "as": "early"})
+        time.sleep(5)
+        rows = snap(f"{tag}-0-page-again{turn}", log)
     _, target = pick(rows, [link], [], ("Link", "StaticText"))
     if target is None:
         return {"link": link, "way": way, "result": "link not found on screen", "log": log}
+    before = {r["key"] for r in rows}
     tap_at(target)
     log.append({"tapped": link, "as": target["kind"]})
-    time.sleep(5)
+    time.sleep(4)
     taps, choice_seen = [], False
     for step in range(1, 11):
         rows = snap(f"{tag}-{step}", log)
+        for wait in range(3):  # give a slow phone up to about 15 more seconds to show something new
+            if step > 1 or {r["key"] for r in rows} - before:
+                break
+            time.sleep(5)
+            rows = snap(f"{tag}-{step}-wait{wait}", log)
         labels = {r["label"] for r in rows if r["kind"] in TAPPABLE}
         choice_seen = choice_seen or {"View", "Download"} <= labels
         pattern, row = pick(rows, ORDERS[way], taps)
@@ -177,6 +188,7 @@ def run(link, n, way, url):
             taps.append(hit)
         time.sleep(4)
     snap(f"{tag}-end", log)
+    time.sleep(3)
     return {"link": link, "way": way, "taps_after_the_link": taps, "reached_add": bool(DONE & set(taps)),
             "choice_seen": choice_seen, "in_calendar_after": in_calendar(), "log": log}
 
