@@ -1,15 +1,16 @@
 """Taps each link on the test page in Safari on an iPhone simulator, as a finger would,
-then follows whatever the phone shows. Saves a picture and the on-screen labels at every step."""
+then follows whatever the phone shows. Saves a picture and the on-screen labels at every step,
+and reads the simulator's calendar afterwards to see which made-up events really landed."""
 import json
 import os
 import pathlib
+import sqlite3
 import subprocess
 import time
 import xml.etree.ElementTree as ET
 
 from appium import webdriver
 from appium.options.ios import XCUITestOptions
-from appium.webdriver.common.appiumby import AppiumBy
 
 OUT = pathlib.Path("out")
 OUT.mkdir(exist_ok=True)
@@ -17,10 +18,16 @@ UDID = os.environ["SIM_UDID"]
 PAGE = os.environ["PAGE_URL"]
 SAFARI = "com.apple.mobilesafari"
 LINKS = ["Link A data download", "Link B data plain", "Link C address plain", "Link D address download", "Link E Google"]
-# What to tap next if the phone shows it, most final first.
-FOLLOW = ["Add to Calendar", "Add All", "Add", "Download", "View", "Allow", "Open", "Downloads", "test-drop-off", "test-drop-off.ics", "event", "event.ics"]
+# What to tap next if the phone shows it, most final first. A trailing * means "starts with".
+TOP = ["Add to Calendar", "Add All", "Add"]
+REST = ["Allow", "Open", "Downloads", "test-drop-off*", "event-*", "OK"]
+ORDERS = {
+    "view": TOP + ["View", "Download"] + REST,
+    "download": TOP + ["Download", "View"] + REST,
+}
 DONE = {"Add to Calendar", "Add All", "Add"}
-KEEP = ("Button", "Link", "StaticText", "Alert", "Sheet", "Cell", "TextField", "Other")
+KEEP = ("Button", "Link", "StaticText", "Alert", "Sheet", "Cell", "TextField", "Other", "NavigationBar")
+TAPPABLE = ("Button", "Cell", "StaticText")
 
 opts = XCUITestOptions()
 opts.udid = UDID
@@ -35,19 +42,14 @@ driver = webdriver.Remote("http://127.0.0.1:4723", options=opts)
 driver.update_settings({"snapshotMaxDepth": 70, "customSnapshotTimeout": 40})
 
 
-def tree():
+def seen():
+    """Visible labels, by kind, in screen order, each with the middle of its box."""
     try:
-        return ET.fromstring(driver.page_source)
+        root = ET.fromstring(driver.page_source)
     except Exception as err:  # noqa: BLE001
         print("source failed:", err)
-        return None
-
-
-def seen(root):
-    """Visible labels, by kind, in screen order."""
-    rows = []
-    if root is None:
-        return rows
+        return []
+    rows, had = [], set()
     for el in root.iter():
         kind = el.tag.replace("XCUIElementType", "")
         label = (el.get("label") or el.get("name") or "").strip()
@@ -55,10 +57,32 @@ def seen(root):
             continue
         if kind == "Other" and len(label) > 60:
             continue
-        row = f"{kind}: {label[:120]}"
-        if row not in rows:
-            rows.append(row)
+        key = f"{kind}: {label[:120]}"
+        if key in had:
+            continue
+        had.add(key)
+        try:
+            x, y, w, h = (float(el.get(k)) for k in ("x", "y", "width", "height"))
+            mid = (x + w / 2, y + h / 2)
+        except Exception:  # noqa: BLE001
+            mid = None
+        rows.append({"kind": kind, "label": label[:120], "mid": mid, "key": key})
     return rows
+
+
+def front_app():
+    try:
+        return driver.execute_script("mobile: activeAppInfo").get("bundleId")
+    except Exception:  # noqa: BLE001
+        return "?"
+
+
+def alert_buttons():
+    """Buttons of a pop-up the phone itself owns (a permission ask), which the page list can miss."""
+    try:
+        return driver.execute_script("mobile: alert", {"action": "getButtons"}) or []
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def snap(tag, log):
@@ -66,87 +90,123 @@ def snap(tag, log):
         driver.get_screenshot_as_file(str(OUT / f"{tag}.png"))
     except Exception as err:  # noqa: BLE001
         print("screenshot failed:", err)
-    rows = seen(tree())
-    log.append({"step": tag, "on_screen": rows})
+    rows = seen()
+    log.append({"step": tag, "app": front_app(), "on_screen": [r["key"] for r in rows]})
     return rows
 
 
-def tap(label, kinds=("Link", "Button", "Cell", "StaticText")):
-    for kind in kinds:
-        found = driver.find_elements(AppiumBy.IOS_PREDICATE, f'type == "XCUIElementType{kind}" AND label == "{label}" AND visible == 1')
-        if found:
-            found[0].click()
-            return kind
-    return None
+def matches(label, pattern):
+    return label.startswith(pattern[:-1]) if pattern.endswith("*") else label == pattern
 
 
-def open_page():
+def pick(rows, order, taps, kinds=TAPPABLE):
+    for pattern in order:
+        if pattern in taps:
+            continue
+        for r in rows:
+            if r["kind"] in kinds and r["mid"] and matches(r["label"], pattern):
+                return pattern, r
+    return None, None
+
+
+def tap_at(row):
+    driver.execute_script("mobile: tap", {"x": row["mid"][0], "y": row["mid"][1]})
+
+
+def in_calendar():
+    db = pathlib.Path.home() / "Library/Developer/CoreSimulator/Devices" / UDID / "data/Library/Calendar/Calendar.sqlitedb"
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        rows = sorted(r[0] for r in con.execute("select summary from CalendarItem where summary like 'Test drop-off%'"))
+        con.close()
+        return rows
+    except Exception as err:  # noqa: BLE001
+        return [f"could not read the calendar: {err!r}"[:200]]
+
+
+def open_page(url):
     try:
         driver.terminate_app(SAFARI)
     except Exception:  # noqa: BLE001
         pass
     time.sleep(1)
-    subprocess.run(["xcrun", "simctl", "openurl", UDID, PAGE], check=False)
+    subprocess.run(["xcrun", "simctl", "openurl", UDID, url], check=False)
     time.sleep(8)
 
 
-def run(link, n):
+def run(link, n, way, url):
     log = []
-    tag = f"{n}-{link.split()[1]}"
-    open_page()
+    tag = f"{n}-{link.split()[1]}-{way}"
+    open_page(url)
     rows = snap(f"{tag}-0-page", log)
-    # First run tips or pop-ups Safari may show before the page.
-    for early in ("Continue", "Not Now", "Close", "OK"):
-        if f"Button: {early}" in rows and not any(link in r for r in rows):
-            tap(early, ("Button",))
-            time.sleep(2)
-            rows = snap(f"{tag}-0-page-after-{early}", log)
-    how = tap(link, ("Link", "StaticText"))
-    log.append({"tapped": link, "as": how})
-    if how is None:
-        return {"link": link, "result": "link not found on screen", "log": log}
-    time.sleep(6)
-    taps = []
-    for step in range(1, 8):
+    for _ in range(4):  # first-run tips Safari may show before the page
+        if any(r["label"] == link for r in rows):
+            break
+        _, early = pick(rows, ["Continue", "Not Now", "Close", "OK"], [], ("Button",))
+        if early:
+            tap_at(early)
+            log.append({"tapped": early["label"], "as": "early"})
+        time.sleep(4)
+        rows = snap(f"{tag}-0-page-again", log)
+    _, target = pick(rows, [link], [], ("Link", "StaticText"))
+    if target is None:
+        return {"link": link, "way": way, "result": "link not found on screen", "log": log}
+    tap_at(target)
+    log.append({"tapped": link, "as": target["kind"]})
+    time.sleep(5)
+    taps, choice_seen = [], False
+    for step in range(1, 11):
         rows = snap(f"{tag}-{step}", log)
-        labels = {r.split(": ", 1)[1] for r in rows if r.split(": ", 1)[0] in ("Button", "Cell", "StaticText")}
-        nxt = next((f for f in FOLLOW if f in labels and f not in taps), None)
-        if nxt is None:
-            break
-        kind = tap(nxt, ("Button", "Cell", "StaticText"))
-        log.append({"tapped": nxt, "as": kind})
-        if kind is None:
-            break
-        taps.append(nxt)
-        time.sleep(5)
-        if nxt in DONE:
-            snap(f"{tag}-{step}-after-{nxt.replace(' ', '-')}", log)
-            break
-    return {"link": link, "taps_after_the_link": taps, "reached_add": bool(DONE & set(taps)), "log": log}
+        labels = {r["label"] for r in rows if r["kind"] in TAPPABLE}
+        choice_seen = choice_seen or {"View", "Download"} <= labels
+        pattern, row = pick(rows, ORDERS[way], taps)
+        if row is not None:
+            tap_at(row)
+            log.append({"tapped": row["label"], "as": row["kind"]})
+            taps.append(pattern)
+        else:
+            buttons = alert_buttons()
+            if not buttons:
+                break
+            log.append({"step": f"{tag}-{step}-phone-pop-up", "app": front_app(), "on_screen": [f"AlertButton: {b}" for b in buttons]})
+            hit = next((p for p in ORDERS[way] if p in buttons and p not in taps), None)
+            if hit is None:
+                break
+            driver.execute_script("mobile: alert", {"action": "accept", "buttonLabel": hit})
+            log.append({"tapped": hit, "as": "phone pop-up"})
+            taps.append(hit)
+        time.sleep(4)
+    snap(f"{tag}-end", log)
+    return {"link": link, "way": way, "taps_after_the_link": taps, "reached_add": bool(DONE & set(taps)),
+            "choice_seen": choice_seen, "in_calendar_after": in_calendar(), "log": log}
 
 
 results = []
 for n, link in enumerate(LINKS, 1):
-    try:
-        results.append(run(link, n))
-    except Exception as err:  # noqa: BLE001
-        results.append({"link": link, "error": repr(err)[:500]})
-    (OUT / "results.json").write_text(json.dumps(results, indent=1))
+    for way, url in (("view", PAGE), ("download", PAGE + "p2.html")):
+        if way == "download" and not (results and results[-1].get("choice_seen")):
+            continue  # the second way only matters where the phone offered View or Download
+        try:
+            results.append(run(link, n, way, url))
+        except Exception as err:  # noqa: BLE001
+            results.append({"link": link, "way": way, "error": repr(err)[:500]})
+        (OUT / "results.json").write_text(json.dumps(results, indent=1))
 
 with open(OUT / "summary.txt", "w") as f:
     f.write(f"device: {os.environ.get('SIM_NAME')} / {os.environ.get('SIM_RUNTIME')}\n")
     for r in results:
-        f.write(f"\n== {r['link']}\n")
+        f.write(f"\n== {r['link']} (preferring {r['way']})\n")
         if "error" in r:
             f.write(f"ERROR {r['error']}\n")
             continue
         if "result" in r:
             f.write(r["result"] + "\n")
-        f.write(f"taps after the link: {r.get('taps_after_the_link')}; reached an Add button: {r.get('reached_add')}\n")
+        f.write(f"taps after the link: {r.get('taps_after_the_link')}; reached an Add button: {r.get('reached_add')}; "
+                f"in the calendar afterwards: {r.get('in_calendar_after')}\n")
         for row in r["log"]:
             if "tapped" in row:
                 f.write(f"  -> TAP {row['tapped']} ({row['as']})\n")
             else:
-                f.write(f"  [{row['step']}] " + " | ".join(row["on_screen"][:40]) + "\n")
+                f.write(f"  [{row['step']}] app {row['app']}: " + " | ".join(row["on_screen"][:60]) + "\n")
 print(open(OUT / "summary.txt").read())
 driver.quit()

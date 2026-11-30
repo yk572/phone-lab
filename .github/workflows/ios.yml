@@ -9,11 +9,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, macos-15]
+        include:
+          - os: macos-26
+            runtime: ""
+          - os: macos-15
+            runtime: "18"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
     env:
       PAGE_URL: https://${{ github.repository_owner }}.github.io/phone-lab/
+      IOS_RUNTIME: ${{ matrix.runtime }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -34,12 +39,18 @@ jobs:
       - name: Boot an iPhone
         run: python lab/boot_sim.py
       - name: Check the test page is up
-        run: curl -sI "${PAGE_URL}event.ics" | head -n 12
+        run: |
+          sleep 45
+          curl -sI "${PAGE_URL}event-c1.ics" | head -n 12
       - name: Tap the links
         run: |
-          appium --log appium.log --log-level error &
-          sleep 12
-          python lab/ios_taps.py
+          appium --address 127.0.0.1 --port 4723 --log-level info > appium.log 2>&1 &
+          for i in $(seq 1 120); do
+            if curl -s http://127.0.0.1:4723/status > /dev/null; then break; fi
+            sleep 2
+          done
+          curl -s http://127.0.0.1:4723/status > /dev/null || { echo "the tap driver did not start"; tail -n 80 appium.log; exit 1; }
+          python lab/ios_taps.py || { tail -n 120 appium.log; exit 1; }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
