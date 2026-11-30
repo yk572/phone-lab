@@ -1,0 +1,49 @@
+name: ios
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["lab/ios_taps.py", "lab/boot_sim.py", ".github/workflows/ios.yml"]
+jobs:
+  ios:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    env:
+      PAGE_URL: https://${{ github.repository_owner }}.github.io/phone-lab/
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: What this machine has
+        run: |
+          xcodebuild -version
+          xcrun simctl list runtimes
+      - name: Install the tap driver
+        run: |
+          npm install -g appium
+          appium driver install xcuitest
+          pip install Appium-Python-Client
+      - name: Boot an iPhone
+        run: python lab/boot_sim.py
+      - name: Check the test page is up
+        run: curl -sI "${PAGE_URL}event.ics" | head -n 12
+      - name: Tap the links
+        run: |
+          appium --log appium.log --log-level error &
+          sleep 12
+          python lab/ios_taps.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-${{ matrix.os }}
+          path: |
+            out/
+            appium.log
